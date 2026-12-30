@@ -2,6 +2,7 @@ package com.fatalium.app;
 
 import android.app.Activity;
 import android.content.Intent;
+import android.graphics.PixelFormat;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
@@ -9,6 +10,7 @@ import android.provider.Settings;
 import android.view.Gravity;
 import android.view.WindowManager;
 import android.widget.Button;
+import android.widget.CheckBox;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 import android.widget.Toast;
@@ -17,6 +19,9 @@ public class MainActivity extends Activity {
 
     private static final int REQ_OVERLAY = 1001;
     private TextView statusText;
+    private CheckBox whCheck;
+    private OverlayView overlayView;
+    private WindowManager wm;
 
     static {
         System.loadLibrary("x1on4ik");
@@ -24,10 +29,12 @@ public class MainActivity extends Activity {
 
     private native int nativeStart(String packageName);
     private native void nativeStop();
+    private native void nativeSetWh(boolean enabled);
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        wm = (WindowManager) getSystemService(WINDOW_SERVICE);
 
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
@@ -47,6 +54,15 @@ public class MainActivity extends Activity {
         statusText.setPadding(0, 24, 0, 24);
         root.addView(statusText);
 
+        whCheck = new CheckBox(this);
+        whCheck.setText("WH (Wallhack)");
+        whCheck.setTextSize(16f);
+        whCheck.setOnCheckedChangeListener((buttonView, isChecked) -> {
+            nativeSetWh(isChecked);
+            Toast.makeText(this, isChecked ? "WH ON" : "WH OFF", Toast.LENGTH_SHORT).show();
+        });
+        root.addView(whCheck);
+
         Button startBtn = new Button(this);
         startBtn.setText("СТАРТ");
         startBtn.setOnClickListener(v -> onStartClicked());
@@ -56,6 +72,7 @@ public class MainActivity extends Activity {
         stopBtn.setText("СТОП");
         stopBtn.setOnClickListener(v -> {
             nativeStop();
+            removeOverlay();
             statusText.setText("Остановлено");
         });
         root.addView(stopBtn);
@@ -89,8 +106,36 @@ public class MainActivity extends Activity {
         int res = nativeStart("com.axlebolt.standoff2");
         if (res == 0) {
             statusText.setText("Инжект запущен. Открой Standoff 2.");
+            addOverlay();
         } else {
             statusText.setText("Ошибка запуска: " + res);
+        }
+    }
+
+    private void addOverlay() {
+        if (overlayView != null) return;
+        overlayView = new OverlayView(this);
+        WindowManager.LayoutParams params = new WindowManager.LayoutParams(
+                WindowManager.LayoutParams.MATCH_PARENT,
+                WindowManager.LayoutParams.MATCH_PARENT,
+                WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                        | WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+                        | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                PixelFormat.TRANSLUCENT
+        );
+        params.gravity = Gravity.TOP | Gravity.START;
+        try {
+            wm.addView(overlayView, params);
+        } catch (Throwable t) {
+            Toast.makeText(this, "Ошибка оверлея: " + t.getMessage(), Toast.LENGTH_LONG).show();
+        }
+    }
+
+    private void removeOverlay() {
+        if (overlayView != null) {
+            try { wm.removeView(overlayView); } catch (Throwable ignored) {}
+            overlayView = null;
         }
     }
 
@@ -98,5 +143,6 @@ public class MainActivity extends Activity {
     protected void onDestroy() {
         super.onDestroy();
         nativeStop();
+        removeOverlay();
     }
 }
