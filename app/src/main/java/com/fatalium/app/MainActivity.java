@@ -34,6 +34,7 @@ public class MainActivity extends Activity {
     private native int nativeStart(String packageName, String readerPath);
     private native void nativeStop();
     private native float[][] nativeGetEsp();
+    private native void nativeSetScreen(float w, float h);
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -46,7 +47,7 @@ public class MainActivity extends Activity {
         root.setPadding(48, 48, 48, 48);
 
         TextView title = new TextView(this);
-        title.setText("X1on4ik_BX — WH Loader");
+        title.setText("X1on4ik");
         title.setTextSize(22f);
         title.setGravity(Gravity.CENTER);
         root.addView(title);
@@ -102,21 +103,43 @@ public class MainActivity extends Activity {
             statusText.setText("Ошибка запуска: " + res);
             return;
         }
-        statusText.setText("Инжект запущен. Открой Standoff 2.");
+        statusText.setText("Запуск... Открываю Standoff 2");
         addOverlay();
         running = true;
         handler.post(espTick);
+        launchGame();
+    }
+
+    private void launchGame() {
+        try {
+            Intent launch = getPackageManager().getLaunchIntentForPackage("com.axlebolt.standoff2");
+            if (launch == null)
+                launch = getPackageManager().getLaunchIntentForPackage("com.axlebolt.standoff2.huawei");
+            if (launch != null) {
+                launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                startActivity(launch);
+            } else {
+                Toast.makeText(this, "Standoff 2 не установлен", Toast.LENGTH_SHORT).show();
+            }
+        } catch (Throwable t) {
+            Toast.makeText(this, "Ошибка запуска игры: " + t.getMessage(), Toast.LENGTH_SHORT).show();
+        }
     }
 
     private final Runnable espTick = new Runnable() {
         @Override
         public void run() {
             if (!running) return;
-            if (overlayView != null && whCheck.isChecked()) {
-                float[][] boxes = nativeGetEsp();
-                overlayView.setBoxes(boxes);
-            } else if (overlayView != null) {
-                overlayView.setBoxes(null);
+            if (overlayView != null) {
+                float w = getResources().getDisplayMetrics().widthPixels;
+                float h = getResources().getDisplayMetrics().heightPixels;
+                nativeSetScreen(w, h);
+                if (whCheck.isChecked()) {
+                    float[][] boxes = nativeGetEsp();
+                    overlayView.setBoxes(boxes);
+                } else {
+                    overlayView.setBoxes(null);
+                }
             }
             handler.postDelayed(this, 33);
         }
@@ -162,3 +185,4 @@ public class MainActivity extends Activity {
         stopWh();
     }
 }
+        
