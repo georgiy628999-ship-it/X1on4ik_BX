@@ -117,7 +117,6 @@ static std::vector<uintptr_t> scan_pointers(uintptr_t start, uintptr_t end, uint
     return res;
 }
 
-// ---- Layout (net_world.h) ----
 struct Layout {
     uint32_t apr_world = 0x20;
     uint32_t rxc_manager = 0x40;
@@ -305,7 +304,6 @@ static void find_world() {
         return;
     }
     LOGI("yjf_klass=0x%lx", (unsigned long)yjf_klass);
-    // сканируем первые 64 МБ от базы libunity (грубая эвристика)
     auto hits = scan_pointers(g_unity, g_unity + 0x4000000, yjf_klass);
     for (auto p : hits) {
         uintptr_t cand = 0;
