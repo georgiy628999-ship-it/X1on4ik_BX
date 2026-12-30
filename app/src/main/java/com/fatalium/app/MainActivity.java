@@ -1,6 +1,7 @@
 package com.fatalium.app;
 
 import android.app.Activity;
+import android.content.ComponentName;
 import android.content.Intent;
 import android.graphics.PixelFormat;
 import android.net.Uri;
@@ -112,9 +113,10 @@ public class MainActivity extends Activity {
 
     private void launchGame() {
         try {
-            Intent launch = new Intent(Intent.ACTION_MAIN);
-            launch.addCategory(Intent.CATEGORY_LAUNCHER);
-            launch.setPackage("com.axlebolt.standoff2");
+            Intent launch = new Intent();
+            launch.setComponent(new ComponentName(
+                    "com.axlebolt.standoff2",
+                    "com.google.firebase.MessagingUnityPlayerActivity"));
             launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
             startActivity(launch);
         } catch (Throwable t) {
