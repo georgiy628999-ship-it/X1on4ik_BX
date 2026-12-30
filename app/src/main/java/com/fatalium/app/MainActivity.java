@@ -6,6 +6,8 @@ import android.graphics.PixelFormat;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
 import android.provider.Settings;
 import android.view.Gravity;
 import android.view.WindowManager;
@@ -22,14 +24,16 @@ public class MainActivity extends Activity {
     private CheckBox whCheck;
     private OverlayView overlayView;
     private WindowManager wm;
+    private final Handler handler = new Handler(Looper.getMainLooper());
+    private boolean running = false;
 
     static {
         System.loadLibrary("x1on4ik");
     }
 
-    private native int nativeStart(String packageName);
+    private native int nativeStart(String packageName, String readerPath);
     private native void nativeStop();
-    private native void nativeSetWh(boolean enabled);
+    private native float[][] nativeGetEsp();
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -55,12 +59,8 @@ public class MainActivity extends Activity {
         root.addView(statusText);
 
         whCheck = new CheckBox(this);
-        whCheck.setText("WH (Wallhack)");
+        whCheck.setText("WH (ESP)");
         whCheck.setTextSize(16f);
-        whCheck.setOnCheckedChangeListener((buttonView, isChecked) -> {
-            nativeSetWh(isChecked);
-            Toast.makeText(this, isChecked ? "WH ON" : "WH OFF", Toast.LENGTH_SHORT).show();
-        });
         root.addView(whCheck);
 
         Button startBtn = new Button(this);
@@ -70,11 +70,7 @@ public class MainActivity extends Activity {
 
         Button stopBtn = new Button(this);
         stopBtn.setText("СТОП");
-        stopBtn.setOnClickListener(v -> {
-            nativeStop();
-            removeOverlay();
-            statusText.setText("Остановлено");
-        });
+        stopBtn.setOnClickListener(v -> stopWh());
         root.addView(stopBtn);
 
         setContentView(root);
@@ -94,23 +90,37 @@ public class MainActivity extends Activity {
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
         if (requestCode == REQ_OVERLAY) {
-            if (Settings.canDrawOverlays(this)) {
-                startWh();
-            } else {
-                Toast.makeText(this, "Нет разрешения на оверлей", Toast.LENGTH_SHORT).show();
-            }
+            if (Settings.canDrawOverlays(this)) startWh();
+            else Toast.makeText(this, "Нет разрешения на оверлей", Toast.LENGTH_SHORT).show();
         }
     }
 
     private void startWh() {
-        int res = nativeStart("com.axlebolt.standoff2");
-        if (res == 0) {
-            statusText.setText("Инжект запущен. Открой Standoff 2.");
-            addOverlay();
-        } else {
+        String readerPath = getApplicationInfo().nativeLibraryDir + "/reader";
+        int res = nativeStart("com.axlebolt.standoff2", readerPath);
+        if (res != 0) {
             statusText.setText("Ошибка запуска: " + res);
+            return;
         }
+        statusText.setText("Инжект запущен. Открой Standoff 2.");
+        addOverlay();
+        running = true;
+        handler.post(espTick);
     }
+
+    private final Runnable espTick = new Runnable() {
+        @Override
+        public void run() {
+            if (!running) return;
+            if (overlayView != null && whCheck.isChecked()) {
+                float[][] boxes = nativeGetEsp();
+                overlayView.setBoxes(boxes);
+            } else if (overlayView != null) {
+                overlayView.setBoxes(null);
+            }
+            handler.postDelayed(this, 33);
+        }
+    };
 
     private void addOverlay() {
         if (overlayView != null) return;
@@ -122,8 +132,7 @@ public class MainActivity extends Activity {
                 WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
                         | WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
                         | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
-                PixelFormat.TRANSLUCENT
-        );
+                PixelFormat.TRANSLUCENT);
         params.gravity = Gravity.TOP | Gravity.START;
         try {
             wm.addView(overlayView, params);
@@ -139,10 +148,17 @@ public class MainActivity extends Activity {
         }
     }
 
+    private void stopWh() {
+        running = false;
+        handler.removeCallbacks(espTick);
+        nativeStop();
+        removeOverlay();
+        statusText.setText("Остановлено");
+    }
+
     @Override
     protected void onDestroy() {
         super.onDestroy();
-        nativeStop();
-        removeOverlay();
+        stopWh();
     }
 }
