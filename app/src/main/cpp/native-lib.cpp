@@ -16,9 +16,8 @@
 
 static volatile bool g_running = false;
 static int g_pid = -1;
-static uintptr_t g_il2cpp_base = 0;
+static uintptr_t g_unity_base = 0;
 
-// Поиск PID через root: su -c pidof <package>
 static int find_pid(const char* pkg) {
     char cmd[256];
     snprintf(cmd, sizeof(cmd), "su -c pidof %s", pkg);
@@ -30,16 +29,19 @@ static int find_pid(const char* pkg) {
     return pid;
 }
 
-// База модуля из /proc/<pid>/maps (читаем через su, т.к. на Android 10+ прямой доступ запрещён)
 static uintptr_t find_module_base(int pid, const char* module) {
     char cmd[256];
-    snprintf(cmd, sizeof(cmd), "su -c 'grep %s /proc/%d/maps | head -n1'", module, pid);
+    snprintf(cmd, sizeof(cmd), "su -c \"cat /proc/%d/maps\"", pid);
     FILE* f = popen(cmd, "r");
     if (!f) return 0;
-    char line[512] = {0};
+
+    char line[1024];
     uintptr_t base = 0;
-    if (fgets(line, sizeof(line), f)) {
-        base = strtoull(line, nullptr, 16);
+    while (fgets(line, sizeof(line), f)) {
+        if (strstr(line, module)) {
+            base = strtoull(line, nullptr, 16);
+            break;
+        }
     }
     pclose(f);
     return base;
@@ -53,17 +55,17 @@ Java_com_fatalium_app_MainActivity_nativeStart(JNIEnv* env, jobject, jstring pkg
     env->ReleaseStringUTFChars(pkgStr, pkg);
 
     if (g_pid <= 0) {
-        LOGE("PID not found (need root)");
+        LOGE("PID not found");
         return -1;
     }
 
-    g_il2cpp_base = find_module_base(g_pid, "libil2cpp.so");
-    if (!g_il2cpp_base) {
-        LOGE("libil2cpp.so not found");
+    g_unity_base = find_module_base(g_pid, "libunity.so");
+    if (!g_unity_base) {
+        LOGE("libunity.so not found");
         return -2;
     }
 
-    LOGI("PID=%d il2cpp_base=0x%lx", g_pid, (unsigned long)g_il2cpp_base);
+    LOGI("PID=%d libunity_base=0x%lx", g_pid, (unsigned long)g_unity_base);
     g_running = true;
     return 0;
 }
