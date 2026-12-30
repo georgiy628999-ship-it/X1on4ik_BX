@@ -15,13 +15,12 @@
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, LOG_TAG, __VA_ARGS__)
 
-// ---- RVAs (из ext_game.h, версия 1.2.0) ----
-static const uintptr_t RVA_YJF_TYPEINFO  = 0xD048D30;
-static const uintptr_t RVA_CAM_TYPEINFO  = 0xD0310F8;
-static const uintptr_t RVA_STEAM_TYPEINFO= 0xD03C980;
-static const uintptr_t OFF_CAM_VIEW      = 0x70;
-static const uintptr_t OFF_CAM_PROJ      = 0xB0;
-static const uintptr_t OFF_STEAM_CAM     = 0x108;
+static const uintptr_t RVA_YJF_TYPEINFO   = 0xD048D30;
+static const uintptr_t RVA_CAM_TYPEINFO   = 0xD0310F8;
+static const uintptr_t RVA_STEAM_TYPEINFO = 0xD03C980;
+static const uintptr_t OFF_CAM_VIEW       = 0x70;
+static const uintptr_t OFF_CAM_PROJ       = 0xB0;
+static const uintptr_t OFF_STEAM_CAM      = 0x108;
 
 static int g_pid = -1;
 static uintptr_t g_unity = 0;
@@ -80,10 +79,9 @@ static bool reader_read(uintptr_t addr, void* dst, size_t len) {
 template <typename T>
 static bool rd(uintptr_t addr, T& out) { return reader_read(addr, &out, sizeof(T)); }
 
-// ---- базовые вещи ----
 static int find_pid(const char* pkg) {
     char cmd[256];
-    snprintf(cmd, sizeof(cmd), "pidof %s", pkg);
+    snprintf(cmd, sizeof(cmd), "su -c 'pidof %s'", pkg);
     FILE* f = popen(cmd, "r");
     if (!f) return -1;
     int pid = -1;
@@ -93,19 +91,16 @@ static int find_pid(const char* pkg) {
 }
 
 static uintptr_t find_base(int pid, const char* module) {
-    char path[64];
-    snprintf(path, sizeof(path), "/proc/%d/maps", pid);
-    FILE* f = fopen(path, "r");
+    char cmd[256];
+    snprintf(cmd, sizeof(cmd), "su -c 'grep %s /proc/%d/maps | head -n1'", module, pid);
+    FILE* f = popen(cmd, "r");
     if (!f) return 0;
     char line[512]; uintptr_t base = 0;
-    while (fgets(line, sizeof(line), f)) {
-        if (strstr(line, module)) { base = strtoull(line, nullptr, 16); break; }
-    }
-    fclose(f);
+    if (fgets(line, sizeof(line), f)) base = strtoull(line, nullptr, 16);
+    pclose(f);
     return base;
 }
 
-// сканирование памяти на указатели == val (упрощённое, через чтение большими блоками)
 static std::vector<uintptr_t> scan_pointers(uintptr_t start, uintptr_t end, uintptr_t val) {
     std::vector<uintptr_t> res;
     const size_t CHUNK = 4096;
@@ -123,7 +118,6 @@ static std::vector<uintptr_t> scan_pointers(uintptr_t start, uintptr_t end, uint
     return res;
 }
 
-// ---- чтение Transform ----
 struct Vec3 { float x, y, z; };
 
 static bool resolve_transform(uintptr_t managed_tf, uintptr_t& hierarchy, int32_t& index) {
@@ -172,7 +166,6 @@ static Vec3 read_transform_pos(uintptr_t managed_tf) {
     return {res[0], res[1], res[2]};
 }
 
-// ---- проекция ----
 static bool world_to_screen(const float vp[16], float sw, float sh, Vec3 w, float& sx, float& sy, float& depth) {
     float wv = vp[3]*w.x + vp[7]*w.y + vp[11]*w.z + vp[15];
     if (wv < 0.01f || !std::isfinite(wv)) return false;
@@ -185,12 +178,10 @@ static bool world_to_screen(const float vp[16], float sw, float sh, Vec3 w, floa
     return true;
 }
 
-// ---- глобальные кэши ----
 static uintptr_t g_world = 0;
 static uintptr_t g_cam_native = 0;
 static float g_vp[16]{};
 
-// упрощённый поиск ClientWorld и камеры
 static void find_world_and_cam() {
     if (!g_unity) return;
     if (!g_cam_native) {
@@ -209,7 +200,6 @@ static void find_world_and_cam() {
     if (!g_cam_native) {
         uintptr_t cam_class = 0;
         if (rd(g_unity + RVA_CAM_TYPEINFO, cam_class) && cam_class) {
-            // просканируем диапазон heap (упрощённо: первые 64 МБ от базы libunity)
             auto hits = scan_pointers(g_unity, g_unity + 0x4000000, cam_class);
             for (auto p : hits) {
                 uintptr_t nat = 0;
@@ -238,7 +228,6 @@ static bool read_vp() {
     return true;
 }
 
-// ---- JNI ----
 extern "C" JNIEXPORT jint JNICALL
 Java_com_fatalium_app_MainActivity_nativeStart(JNIEnv* env, jobject, jstring pkgStr, jstring readerPath) {
     const char* pkg = env->GetStringUTFChars(pkgStr, nullptr);
@@ -266,17 +255,13 @@ Java_com_fatalium_app_MainActivity_nativeStop(JNIEnv*, jobject) {
     if (g_r_pid > 0) { kill(g_r_pid, SIGTERM); g_r_pid = -1; }
 }
 
-// Возвращает массив float[7]: {left, top, right, bottom, team, dist, flags}
-// Простой вариант: ищем игроков, читая feet/head из трансформов через world.
-// (Упрощённо — пока находит игроков по world и читает only feet/head; полноценный net_reader — отдельный шаг.)
 extern "C" JNIEXPORT jobjectArray JNICALL
 Java_com_fatalium_app_MainActivity_nativeGetEsp(JNIEnv* env, jobject) {
     std::vector<std::vector<float>> out;
     if (g_running && g_unity) {
         find_world_and_cam();
         if (g_cam_native && read_vp()) {
-            // Временная заглушка: реальное чтение world/players будет в следующем шаге.
-            // Здесь можно читать world через net-хелпер и добавлять боксы.
+            // Заглушка: чтение world/players подключим следующим шагом.
         }
     }
     jclass floatArr = env->FindClass("[F");
