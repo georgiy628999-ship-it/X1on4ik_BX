@@ -118,8 +118,130 @@ static std::vector<uintptr_t> scan_pointers(uintptr_t start, uintptr_t end, uint
     return res;
 }
 
+// ---- Layout (из net_world.h) ----
+struct Layout {
+    uint32_t apr_world = 0x20;
+    uint32_t rxc_manager = 0x40;
+    uint32_t zvf_manager = 0x50;
+    uint32_t ymu_registry = 0x30;
+    uint32_t pgg_objects = 0x18;
+    uint32_t gkb_array = 0x10, gkb_count = 0x18;
+    uint32_t afd_id = 0x10;
+    uint32_t afd_components = 0x28;
+    uint32_t kuc_list = 0x10;
+    uint32_t list_items = 0x10, list_size = 0x18;
+    uint32_t array_length = 0x18, array_data = 0x20;
+    uint32_t rxc_history = 0x30, foc_ring = 0x10, cwk_array = 0x18;
+    uint32_t wst_tick = 0x18, wst_actors = 0x28, zit_array = 0x10, zit_count = 0x18;
+    uint32_t kvu_id = 0x13, kvu_account = 0x18, kvu_props = 0x28;
+    uint32_t klass_name = 0x60;
+    uint32_t string_length = 0x10, string_chars = 0x14;
+};
+static Layout L;
+
 struct Vec3 { float x, y, z; };
 
+static bool plausible(uint64_t p) { return (p & 0x00FFFFFFFFFFFFFFull) >= 0x10000 && (p & 7) == 0; }
+
+static bool read_ptr(uintptr_t a, uintptr_t& v) {
+    uint64_t x = 0; if (!rd(a, x) || !plausible(x)) return false; v = (uintptr_t)x; return true;
+}
+static bool read_cstr(uintptr_t a, std::string& s, size_t max = 40) {
+    s.clear(); char buf[64]; if (max > sizeof buf) max = sizeof buf;
+    if (!reader_read(a, buf, max)) return false;
+    for (size_t i = 0; i < max; ++i) {
+        if (buf[i] == 0) return !s.empty();
+        unsigned char u = (unsigned char)buf[i];
+        if (u < 0x20 || u > 0x7E) return false;
+        s += buf[i];
+    }
+    return false;
+}
+static bool class_name(uintptr_t obj, std::string& out) {
+    uintptr_t klass = 0; uint64_t name = 0;
+    if (!read_ptr(obj, klass) || !rd(klass + L.klass_name, name) || (name & 0x00FFFFFFFFFFFFFFull) < 0x10000) return false;
+    return read_cstr((uintptr_t)name, out);
+}
+static bool read_managed_string(uintptr_t str_obj, std::string& out) {
+    out.clear();
+    int32_t len = 0;
+    if (!plausible(str_obj) || !rd(str_obj + L.string_length, len) || len < 0 || len > 128) return false;
+    std::vector<uint16_t> ch(len);
+    if (len && !reader_read(str_obj + L.string_chars, ch.data(), len * 2)) return false;
+    for (uint16_t c : ch) out += (c < 0x80) ? (char)c : '?';
+    return true;
+}
+
+static bool all_objects(uintptr_t world, std::vector<uintptr_t>& out) {
+    out.clear();
+    std::string wc;
+    if (!class_name(world, wc)) return false;
+    uintptr_t mgr = 0, reg = 0, list = 0, arr = 0;
+    uint32_t moff = (wc == "zvf") ? L.zvf_manager : L.rxc_manager;
+    if (!read_ptr(world + moff, mgr)) return false;
+    if (!read_ptr(mgr + L.ymu_registry, reg)) return false;
+    if (!read_ptr(reg + L.pgg_objects, list)) return false;
+    int32_t count = 0; uint64_t alen = 0;
+    if (!read_ptr(list + L.gkb_array, arr) || !rd(list + L.gkb_count, count)) return false;
+    if (!rd(arr + L.array_length, alen)) return false;
+    if (count < 0 || (uint64_t)count > alen || count > 4096) return false;
+    std::vector<uint64_t> el(count);
+    if (count && !reader_read(arr + L.array_data, el.data(), count * 8)) return false;
+    for (uint64_t p : el) if (plausible(p)) out.push_back((uintptr_t)p);
+    return true;
+}
+
+struct NetId { uint32_t raw; uint8_t owner, type; uint16_t instance; };
+static bool net_id(uintptr_t afd, NetId& id) {
+    uint8_t b[8];
+    if (!reader_read(afd + L.afd_id, b, 8)) return false;
+    id.raw = b[0] | b[1]<<8 | b[2]<<16 | b[3]<<24;
+    id.owner = b[4]; id.type = b[5]; id.instance = b[6] | b[7]<<8;
+    return true;
+}
+struct Comp { uintptr_t obj; std::string cls; };
+static bool net_object(uintptr_t afd, NetId& id, std::vector<Comp>& comps) {
+    comps.clear();
+    if (!net_id(afd, id)) return false;
+    uintptr_t store = 0, list = 0, items = 0; int32_t size = 0; uint64_t alen = 0;
+    if (!read_ptr(afd + L.afd_components, store) || !read_ptr(store + L.kuc_list, list)) return false;
+    if (!read_ptr(list + L.list_items, items) || !rd(list + L.list_size, size)) return false;
+    if (size < 0 || size > 64 || !rd(items + L.array_length, alen) || (uint64_t)size > alen) return false;
+    std::vector<uint64_t> el(size);
+    if (size && !reader_read(items + L.array_data, el.data(), size * 8)) return false;
+    for (uint64_t p : el) {
+        Comp c; c.obj = p;
+        if (!plausible(p) || !class_name(p, c.cls)) continue;
+        comps.push_back(std::move(c));
+    }
+    return true;
+}
+
+static bool latest_actors(uintptr_t world, std::vector<uintptr_t>& kvus, uint32_t* tick) {
+    kvus.clear();
+    uintptr_t foc = 0, ring = 0, arr = 0; uint64_t alen = 0;
+    if (!read_ptr(world + L.rxc_history, foc) || !read_ptr(foc + L.foc_ring, ring) || !read_ptr(ring + L.cwk_array, arr)) return false;
+    if (!rd(arr + L.array_length, alen) || alen == 0 || alen > 256) return false;
+    std::vector<uint64_t> el(alen);
+    if (!reader_read(arr + L.array_data, el.data(), alen * 8)) return false;
+    uintptr_t best = 0; uint32_t best_tick = 0;
+    for (uint64_t p : el) {
+        uint32_t t = 0;
+        if (!plausible(p) || !rd((uintptr_t)p + L.wst_tick, t)) continue;
+        if (!best || (int32_t)(t - best_tick) > 0) { best = (uintptr_t)p; best_tick = t; }
+    }
+    if (!best) return false;
+    uintptr_t zit = 0, items = 0; int32_t count = 0;
+    if (!read_ptr(best + L.wst_actors, zit) || !read_ptr(zit + L.zit_array, items) || !rd(zit + L.zit_count, count)) return false;
+    if (!rd(items + L.array_length, alen) || count < 0 || (uint64_t)count > alen || count > 64) return false;
+    std::vector<uint64_t> ac(count);
+    if (count && !reader_read(items + L.array_data, ac.data(), count * 8)) return false;
+    for (uint64_t p : ac) if (plausible(p)) kvus.push_back((uintptr_t)p);
+    if (tick) *tick = best_tick;
+    return true;
+}
+
+// ---- Transform ----
 static bool resolve_transform(uintptr_t managed_tf, uintptr_t& hierarchy, int32_t& index) {
     uintptr_t native_tf = 0;
     if (!rd(managed_tf + 0x10, native_tf) || native_tf < 0x10000) return false;
@@ -139,14 +261,12 @@ static Vec3 read_transform_pos(uintptr_t managed_tf) {
     uintptr_t local_transforms = 0, parent_indices = 0;
     if (!rd(hierarchy + 0x18, local_transforms) || !local_transforms) return zero;
     if (!rd(hierarchy + 0x20, parent_indices) || !parent_indices) return zero;
-
     struct TMatrix { float pos[4]; float rot[4]; float scale[4]; };
     TMatrix cur{};
     if (!reader_read(local_transforms + (uintptr_t)index * sizeof(TMatrix), &cur, sizeof(TMatrix))) return zero;
     float res[3] = {cur.pos[0], cur.pos[1], cur.pos[2]};
     int32_t parent = -1;
     if (!rd(parent_indices + (uintptr_t)index * 4, parent)) return {res[0], res[1], res[2]};
-
     for (int depth = 0; depth < 64 && parent >= 0 && parent <= 8192; ++depth) {
         TMatrix pm{};
         if (!reader_read(local_transforms + (uintptr_t)parent * sizeof(TMatrix), &pm, sizeof(TMatrix))) break;
@@ -181,36 +301,19 @@ static bool world_to_screen(const float vp[16], float sw, float sh, Vec3 w, floa
 static uintptr_t g_world = 0;
 static uintptr_t g_cam_native = 0;
 static float g_vp[16]{};
+static float g_sw = 0, g_sh = 0;
 
-static void find_world_and_cam() {
-    if (!g_unity) return;
-    if (!g_cam_native) {
-        uintptr_t sa_class = 0;
-        if (rd(g_unity + RVA_STEAM_TYPEINFO, sa_class) && sa_class) {
-            uintptr_t statics = 0, singleton = 0, main_cam = 0, nat = 0;
-            if (rd(sa_class + 0x118, statics) && statics &&
-                rd(statics, singleton) && singleton &&
-                rd(singleton + OFF_STEAM_CAM, main_cam) && main_cam &&
-                rd(main_cam + 0x10, nat) && nat) {
-                g_cam_native = nat;
-                LOGI("cam found via SteamAudio: 0x%lx", (unsigned long)nat);
-            }
-        }
-    }
-    if (!g_cam_native) {
-        uintptr_t cam_class = 0;
-        if (rd(g_unity + RVA_CAM_TYPEINFO, cam_class) && cam_class) {
-            auto hits = scan_pointers(g_unity, g_unity + 0x4000000, cam_class);
-            for (auto p : hits) {
-                uintptr_t nat = 0;
-                if (!rd(p + 0x10, nat) || !nat) continue;
-                float v[16]{}, pr[16]{};
-                if (!reader_read(nat + OFF_CAM_VIEW, v, sizeof(v))) continue;
-                if (!reader_read(nat + OFF_CAM_PROJ, pr, sizeof(pr))) continue;
-                bool ok = true;
-                for (int i = 0; i < 16; ++i) if (!std::isfinite(v[i]) || !std::isfinite(pr[i])) { ok = false; break; }
-                if (ok && pr[11] < -0.5f && fabs(pr[0]) > 0.1f) { g_cam_native = nat; LOGI("cam found: 0x%lx", (unsigned long)nat); break; }
-            }
+static void find_cam() {
+    if (g_cam_native || !g_unity) return;
+    uintptr_t sa_class = 0;
+    if (rd(g_unity + RVA_STEAM_TYPEINFO, sa_class) && sa_class) {
+        uintptr_t statics = 0, singleton = 0, main_cam = 0, nat = 0;
+        if (rd(sa_class + 0x118, statics) && statics &&
+            rd(statics, singleton) && singleton &&
+            rd(singleton + OFF_STEAM_CAM, main_cam) && main_cam &&
+            rd(main_cam + 0x10, nat) && nat) {
+            g_cam_native = nat;
+            LOGI("cam found: 0x%lx", (unsigned long)nat);
         }
     }
 }
@@ -235,13 +338,10 @@ Java_com_fatalium_app_MainActivity_nativeStart(JNIEnv* env, jobject, jstring pkg
     g_pid = find_pid(pkg);
     env->ReleaseStringUTFChars(pkgStr, pkg);
     if (g_pid <= 0) { env->ReleaseStringUTFChars(readerPath, rpath); return -1; }
-
     g_unity = find_base(g_pid, "libunity.so");
     if (!g_unity) { env->ReleaseStringUTFChars(readerPath, rpath); return -2; }
-
     if (!reader_start(rpath, g_pid)) { env->ReleaseStringUTFChars(readerPath, rpath); return -3; }
     env->ReleaseStringUTFChars(readerPath, rpath);
-
     g_running = true;
     LOGI("started pid=%d unity=0x%lx", g_pid, (unsigned long)g_unity);
     return 0;
@@ -255,13 +355,51 @@ Java_com_fatalium_app_MainActivity_nativeStop(JNIEnv*, jobject) {
     if (g_r_pid > 0) { kill(g_r_pid, SIGTERM); g_r_pid = -1; }
 }
 
+// Возвращает массив float[6]: {left, top, right, bottom, team, dist}
 extern "C" JNIEXPORT jobjectArray JNICALL
 Java_com_fatalium_app_MainActivity_nativeGetEsp(JNIEnv* env, jobject) {
     std::vector<std::vector<float>> out;
     if (g_running && g_unity) {
-        find_world_and_cam();
-        if (g_cam_native && read_vp()) {
-            // Заглушка: чтение world/players подключим следующим шагом.
+        find_cam();
+        if (g_cam_native && read_vp() && g_world) {
+            // найдём local id и team
+            std::vector<uintptr_t> kvus; uint32_t tick = 0;
+            uint8_t local_id = 0, local_team = 0;
+            if (latest_actors(g_world, kvus, &tick)) {
+                // local id ищем по совпадению? Упрощённо: берём первого с hp>0 и не local — пока не различаем.
+                // Для начала просто рисуем всех, team=0.
+            }
+            std::vector<uintptr_t> objs;
+            if (all_objects(g_world, objs)) {
+                for (uintptr_t o : objs) {
+                    NetId id; std::vector<Comp> comps;
+                    if (!net_object(o, id, comps) || id.type != 1 || id.owner == 0) continue;
+                    uintptr_t gkg = 0, boe = 0, nlo = 0;
+                    for (auto& c : comps) {
+                        if (c.cls == "wag") gkg = c.obj;
+                        else if (c.cls == "cjs") boe = c.obj;
+                        else if (c.cls == "ydk") nlo = c.obj;
+                    }
+                    if (!gkg) continue;
+                    uintptr_t feet_tf = 0, head_tf = 0;
+                    if (!read_ptr(gkg + 0x28, feet_tf) || !read_ptr(gkg + 0x30, head_tf)) continue;
+                    Vec3 feet = read_transform_pos(feet_tf);
+                    Vec3 head = read_transform_pos(head_tf);
+                    if (feet.x == 0 && feet.y == 0 && feet.z == 0) continue;
+                    if (head.x == 0 && head.y == 0 && head.z == 0) head = {feet.x, feet.y + 1.7f, feet.z};
+                    float fx, fy, fz, hx, hy, hz;
+                    if (!world_to_screen(g_vp, g_sw, g_sh, feet, fx, fy, fz)) continue;
+                    if (!world_to_screen(g_vp, g_sw, g_sh, head, hx, hy, hz)) continue;
+                    float left = fmin(hx, fx), right = fmax(hx, fx);
+                    float top = fmin(hy, fy), bottom = fmax(hy, fy);
+                    if (right - left < 1 || bottom - top < 1) continue;
+                    float dist = sqrtf((feet.x*feet.x)+(feet.y*feet.y)+(feet.z*feet.z));
+                    // hp/team можно достать из nlo (ydk): hp @+0x10, team из latest_actors (пока 0)
+                    int hp = 100;
+                    if (nlo) { uint16_t h = 100; if (rd(nlo + 0x10, h)) hp = h; }
+                    out.push_back({left, top, right, bottom, 0.0f, dist});
+                }
+            }
         }
     }
     jclass floatArr = env->FindClass("[F");
@@ -273,4 +411,14 @@ Java_com_fatalium_app_MainActivity_nativeGetEsp(JNIEnv* env, jobject) {
         env->DeleteLocalRef(fa);
     }
     return arr;
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_fatalium_app_MainActivity_nativeSetScreen(JNIEnv*, jobject, jfloat w, jfloat h) {
+    g_sw = w; g_sh = h;
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_fatalium_app_MainActivity_nativeSetWorld(JNIEnv*, jobject, jlong w) {
+    g_world = (uintptr_t)w;
 }
