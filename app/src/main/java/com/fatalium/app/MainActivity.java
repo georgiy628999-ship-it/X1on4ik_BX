@@ -112,15 +112,11 @@ public class MainActivity extends Activity {
 
     private void launchGame() {
         try {
-            Intent launch = getPackageManager().getLaunchIntentForPackage("com.axlebolt.standoff2");
-            if (launch == null)
-                launch = getPackageManager().getLaunchIntentForPackage("com.axlebolt.standoff2.huawei");
-            if (launch != null) {
-                launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                startActivity(launch);
-            } else {
-                Toast.makeText(this, "Standoff 2 не установлен", Toast.LENGTH_SHORT).show();
-            }
+            Intent launch = new Intent(Intent.ACTION_MAIN);
+            launch.addCategory(Intent.CATEGORY_LAUNCHER);
+            launch.setPackage("com.axlebolt.standoff2");
+            launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            startActivity(launch);
         } catch (Throwable t) {
             Toast.makeText(this, "Ошибка запуска игры: " + t.getMessage(), Toast.LENGTH_SHORT).show();
         }
