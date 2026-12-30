@@ -25,7 +25,6 @@ static const uintptr_t OFF_STEAM_CAM      = 0x108;
 static int g_pid = -1;
 static uintptr_t g_unity = 0;
 static volatile bool g_running = false;
-
 static int g_r_fd_in = -1, g_r_fd_out = -1;
 static pid_t g_r_pid = -1;
 
@@ -118,7 +117,7 @@ static std::vector<uintptr_t> scan_pointers(uintptr_t start, uintptr_t end, uint
     return res;
 }
 
-// ---- Layout (из net_world.h) ----
+// ---- Layout (net_world.h) ----
 struct Layout {
     uint32_t apr_world = 0x20;
     uint32_t rxc_manager = 0x40;
@@ -142,7 +141,6 @@ static Layout L;
 struct Vec3 { float x, y, z; };
 
 static bool plausible(uint64_t p) { return (p & 0x00FFFFFFFFFFFFFFull) >= 0x10000 && (p & 7) == 0; }
-
 static bool read_ptr(uintptr_t a, uintptr_t& v) {
     uint64_t x = 0; if (!rd(a, x) || !plausible(x)) return false; v = (uintptr_t)x; return true;
 }
@@ -161,15 +159,6 @@ static bool class_name(uintptr_t obj, std::string& out) {
     uintptr_t klass = 0; uint64_t name = 0;
     if (!read_ptr(obj, klass) || !rd(klass + L.klass_name, name) || (name & 0x00FFFFFFFFFFFFFFull) < 0x10000) return false;
     return read_cstr((uintptr_t)name, out);
-}
-static bool read_managed_string(uintptr_t str_obj, std::string& out) {
-    out.clear();
-    int32_t len = 0;
-    if (!plausible(str_obj) || !rd(str_obj + L.string_length, len) || len < 0 || len > 128) return false;
-    std::vector<uint16_t> ch(len);
-    if (len && !reader_read(str_obj + L.string_chars, ch.data(), len * 2)) return false;
-    for (uint16_t c : ch) out += (c < 0x80) ? (char)c : '?';
-    return true;
 }
 
 static bool all_objects(uintptr_t world, std::vector<uintptr_t>& out) {
@@ -217,31 +206,6 @@ static bool net_object(uintptr_t afd, NetId& id, std::vector<Comp>& comps) {
     return true;
 }
 
-static bool latest_actors(uintptr_t world, std::vector<uintptr_t>& kvus, uint32_t* tick) {
-    kvus.clear();
-    uintptr_t foc = 0, ring = 0, arr = 0; uint64_t alen = 0;
-    if (!read_ptr(world + L.rxc_history, foc) || !read_ptr(foc + L.foc_ring, ring) || !read_ptr(ring + L.cwk_array, arr)) return false;
-    if (!rd(arr + L.array_length, alen) || alen == 0 || alen > 256) return false;
-    std::vector<uint64_t> el(alen);
-    if (!reader_read(arr + L.array_data, el.data(), alen * 8)) return false;
-    uintptr_t best = 0; uint32_t best_tick = 0;
-    for (uint64_t p : el) {
-        uint32_t t = 0;
-        if (!plausible(p) || !rd((uintptr_t)p + L.wst_tick, t)) continue;
-        if (!best || (int32_t)(t - best_tick) > 0) { best = (uintptr_t)p; best_tick = t; }
-    }
-    if (!best) return false;
-    uintptr_t zit = 0, items = 0; int32_t count = 0;
-    if (!read_ptr(best + L.wst_actors, zit) || !read_ptr(zit + L.zit_array, items) || !rd(zit + L.zit_count, count)) return false;
-    if (!rd(items + L.array_length, alen) || count < 0 || (uint64_t)count > alen || count > 64) return false;
-    std::vector<uint64_t> ac(count);
-    if (count && !reader_read(items + L.array_data, ac.data(), count * 8)) return false;
-    for (uint64_t p : ac) if (plausible(p)) kvus.push_back((uintptr_t)p);
-    if (tick) *tick = best_tick;
-    return true;
-}
-
-// ---- Transform ----
 static bool resolve_transform(uintptr_t managed_tf, uintptr_t& hierarchy, int32_t& index) {
     uintptr_t native_tf = 0;
     if (!rd(managed_tf + 0x10, native_tf) || native_tf < 0x10000) return false;
@@ -302,6 +266,7 @@ static uintptr_t g_world = 0;
 static uintptr_t g_cam_native = 0;
 static float g_vp[16]{};
 static float g_sw = 0, g_sh = 0;
+static bool g_world_tried = false;
 
 static void find_cam() {
     if (g_cam_native || !g_unity) return;
@@ -331,6 +296,30 @@ static bool read_vp() {
     return true;
 }
 
+static void find_world() {
+    if (g_world || !g_unity || g_world_tried) return;
+    g_world_tried = true;
+    uintptr_t yjf_klass = 0;
+    if (!rd(g_unity + RVA_YJF_TYPEINFO, yjf_klass) || !yjf_klass) {
+        LOGE("yjf typeinfo read failed");
+        return;
+    }
+    LOGI("yjf_klass=0x%lx", (unsigned long)yjf_klass);
+    // сканируем первые 64 МБ от базы libunity (грубая эвристика)
+    auto hits = scan_pointers(g_unity, g_unity + 0x4000000, yjf_klass);
+    for (auto p : hits) {
+        uintptr_t cand = 0;
+        if (!read_ptr(p, cand)) continue;
+        std::vector<uintptr_t> objs;
+        if (all_objects(cand, objs) && !objs.empty()) {
+            g_world = cand;
+            LOGI("world found: 0x%lx (%zu objs)", (unsigned long)cand, objs.size());
+            return;
+        }
+    }
+    LOGI("world not found in scan");
+}
+
 extern "C" JNIEXPORT jint JNICALL
 Java_com_fatalium_app_MainActivity_nativeStart(JNIEnv* env, jobject, jstring pkgStr, jstring readerPath) {
     const char* pkg = env->GetStringUTFChars(pkgStr, nullptr);
@@ -355,20 +344,13 @@ Java_com_fatalium_app_MainActivity_nativeStop(JNIEnv*, jobject) {
     if (g_r_pid > 0) { kill(g_r_pid, SIGTERM); g_r_pid = -1; }
 }
 
-// Возвращает массив float[6]: {left, top, right, bottom, team, dist}
 extern "C" JNIEXPORT jobjectArray JNICALL
 Java_com_fatalium_app_MainActivity_nativeGetEsp(JNIEnv* env, jobject) {
     std::vector<std::vector<float>> out;
     if (g_running && g_unity) {
         find_cam();
+        find_world();
         if (g_cam_native && read_vp() && g_world) {
-            // найдём local id и team
-            std::vector<uintptr_t> kvus; uint32_t tick = 0;
-            uint8_t local_id = 0, local_team = 0;
-            if (latest_actors(g_world, kvus, &tick)) {
-                // local id ищем по совпадению? Упрощённо: берём первого с hp>0 и не local — пока не различаем.
-                // Для начала просто рисуем всех, team=0.
-            }
             std::vector<uintptr_t> objs;
             if (all_objects(g_world, objs)) {
                 for (uintptr_t o : objs) {
@@ -393,10 +375,7 @@ Java_com_fatalium_app_MainActivity_nativeGetEsp(JNIEnv* env, jobject) {
                     float left = fmin(hx, fx), right = fmax(hx, fx);
                     float top = fmin(hy, fy), bottom = fmax(hy, fy);
                     if (right - left < 1 || bottom - top < 1) continue;
-                    float dist = sqrtf((feet.x*feet.x)+(feet.y*feet.y)+(feet.z*feet.z));
-                    // hp/team можно достать из nlo (ydk): hp @+0x10, team из latest_actors (пока 0)
-                    int hp = 100;
-                    if (nlo) { uint16_t h = 100; if (rd(nlo + 0x10, h)) hp = h; }
+                    float dist = sqrtf(feet.x*feet.x + feet.y*feet.y + feet.z*feet.z);
                     out.push_back({left, top, right, bottom, 0.0f, dist});
                 }
             }
@@ -416,9 +395,4 @@ Java_com_fatalium_app_MainActivity_nativeGetEsp(JNIEnv* env, jobject) {
 extern "C" JNIEXPORT void JNICALL
 Java_com_fatalium_app_MainActivity_nativeSetScreen(JNIEnv*, jobject, jfloat w, jfloat h) {
     g_sw = w; g_sh = h;
-}
-
-extern "C" JNIEXPORT void JNICALL
-Java_com_fatalium_app_MainActivity_nativeSetWorld(JNIEnv*, jobject, jlong w) {
-    g_world = (uintptr_t)w;
 }
